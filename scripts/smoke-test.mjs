@@ -1,0 +1,482 @@
+// End-to-end smoke test in a phone-sized Chrome window.
+// Usage: npm run build && npx vite preview --port 4173 &
+//        node scripts/smoke-test.mjs [url] [screenshotDir]
+import { chromium } from 'playwright-core'
+import fs from 'node:fs'
+
+const URL = process.argv[2] ?? 'http://localhost:4173/'
+const SHOTS = process.argv[3] ?? ''
+const CHROME = process.env.CHROME ?? '/usr/bin/google-chrome'
+const results = []
+const errors = []
+const ok = (name, cond, extra = '') => {
+  results.push({ name, pass: !!cond })
+  console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}${extra ? '  ' + extra : ''}`)
+}
+
+const browser = await chromium.launch({ executablePath: CHROME, args: ['--no-sandbox'] })
+const ctx = await browser.newContext({ viewport: { width: 393, height: 851 }, deviceScaleFactor: 2.75, isMobile: true, hasTouch: true, acceptDownloads: true, locale: 'en-GB', colorScheme: 'light' })
+const page = await ctx.newPage()
+await page.clock.install({ time: new Date(2026, 10, 20, 8, 30) })
+page.on('console', (m) => m.type() === 'error' && errors.push(m.text()))
+page.on('pageerror', (e) => errors.push(e.message))
+page.setDefaultTimeout(8000)
+const external = []
+ctx.on('request', (r) => !r.url().startsWith(new globalThis.URL(URL).origin) && !r.url().startsWith('data:') && !r.url().startsWith('blob:') && external.push(r.url()))
+process.on('uncaughtException', async (e) => {
+  console.error('ERROR', e.message)
+  await page.screenshot({ path: '/tmp/smoke-fail.png' }).catch(() => {})
+  console.error('URL', page.url())
+  process.exit(2)
+})
+
+let shotN = 0
+const shot = async (name) => {
+  if (!SHOTS) return
+  fs.mkdirSync(SHOTS, { recursive: true })
+  await page.locator('.pointer-events-auto.anim-pop').first().waitFor({ state: 'detached', timeout: 5000 }).catch(() => {})
+  await page.waitForTimeout(400)
+  await page.screenshot({ path: `${SHOTS}/${String(++shotN).padStart(2, '0')}-${name}.png` })
+}
+const STORES = ['assets', 'transactions', 'snapshots', 'journal', 'decisions', 'goals', 'knowledge', 'rules', 'reflections', 'watchlist', 'income', 'reading', 'milestones', 'lessons', 'rates']
+const data = async () => {
+  await page.waitForTimeout(250)
+  return page.evaluate(
+    (names) =>
+      new Promise((res) => {
+        const r = indexedDB.open('investor-mindset')
+        r.onsuccess = () => {
+          const db = r.result
+          const tx = db.transaction(names)
+          const out = {}
+          let n = 0
+          for (const s of names) {
+            const g = tx.objectStore(s).getAll()
+            g.onsuccess = () => {
+              out[s] = g.result
+              if (++n === names.length) {
+                db.close()
+                res(out)
+              }
+            }
+          }
+        }
+      }),
+    STORES,
+  )
+}
+const go = async (hash) => {
+  await page.evaluate((h) => ((location.hash = h), window.scrollTo(0, 0)), hash)
+  await page.waitForTimeout(350)
+}
+const btn = (name, exact = false) => page.getByRole('button', { name, exact })
+const text = (t) => page.getByText(t, { exact: false }).first()
+const visible = async (t) => text(t).waitFor({ timeout: 3000 }).then(() => true, () => false)
+const main = () => page.locator('main').first().innerText()
+const sel = (label) => page.locator('label', { has: page.locator(`span:text-is("${label}")`) }).locator('select').first()
+const fill = async (label, v) => page.getByLabel(label, { exact: true }).first().fill(v)
+const save = async (name) => {
+  await page.locator('.fixed.bottom-0').getByRole('button', { name }).click()
+  await page.waitForTimeout(400)
+}
+
+// ---------- onboarding ----------
+await page.goto(URL)
+await text('Think Like an Investor').waitFor()
+ok('onboarding screen 1', await visible('Develop a disciplined mindset'))
+await shot('onboarding-1')
+await btn('Continue').click()
+ok('onboarding screen 2', await visible('Understand Your Investments'))
+await btn('Continue').click()
+ok('onboarding screen 3 with disclaimer', (await visible('Build Your Financial Journey')) && (await visible('does not provide financial, investment, tax, or legal advice')))
+await shot('onboarding-3')
+await btn(/let’s begin/).click()
+await page.waitForTimeout(300)
+ok('empty dashboard message', await visible('Your investment journey starts with your first recorded asset.'))
+await shot('home-empty')
+let d = await data()
+ok('first launch has no assets and 14 knowledge entries', d.assets.length === 0 && d.knowledge.length === 14)
+
+// ---------- settings: Indonesian number style, IDR ----------
+await go('#/settings')
+await page.getByRole('tab', { name: '1.234.567,89' }).click()
+ok('number style set to Indonesian', JSON.parse(await page.evaluate(() => localStorage.getItem('im:prefs'))).numberStyle === 'id')
+await page.getByLabel('Your name', { exact: true }).fill('Raka')
+
+// ---------- add assets ----------
+await go('#/asset/new')
+await fill('Asset name', 'Bank Central Asia')
+await page.getByLabel('Ticker or symbol (optional)', { exact: true }).fill('bbca')
+await fill('Quantity', '100')
+await fill('Price paid per unit', '9.000')
+await fill('Fees', '2.700')
+await page.getByLabel('Purchase date', { exact: true }).fill('2026-03-10')
+await page.getByLabel('Current estimated price per unit', { exact: true }).fill('9.500')
+await shot('add-asset')
+await save('Add asset')
+ok('asset detail opens after add', await visible('Bank Central Asia'))
+d = await data()
+const bbca = d.assets.find((a) => a.name === 'Bank Central Asia')
+ok('asset stored with symbol uppercased and price', bbca?.symbol === 'BBCA' && bbca?.currentPrice === '9500')
+ok('initial buy stored with decimal strings', d.transactions[0]?.quantity === '100' && d.transactions[0]?.price === '9000' && d.transactions[0]?.fee === '2700')
+let body = await main()
+ok('avg price includes fee (Rp9.027)', body.includes('Rp9.027'), body.match(/Rp9\.0\d\d/)?.[0])
+ok('unrealized P/L shown (+Rp47.300)', body.includes('+Rp47.300'))
+await shot('asset-detail')
+
+// second buy at another price
+await btn('Buy', true).click()
+await fill('Quantity', '50')
+await fill('Price per unit', '9.600')
+await page.getByLabel('Date', { exact: true }).fill('2026-05-04')
+ok('live total shown in form', (await main()).includes('Rp480.000'))
+await save('Record buy')
+// partial sale
+await btn('Sell', true).click()
+await fill('Quantity', '200')
+await fill('Price per unit', '10.000')
+await page.getByLabel('Date', { exact: true }).fill('2026-08-01')
+await save('Record sell')
+ok('overselling is refused with a message', await visible('more units than were held'))
+await fill('Quantity', '60')
+ok('realized P/L preview shown', (await main()).includes('Realized P/L'))
+await shot('sell-form')
+await save('Record sell')
+d = await data()
+ok('sale saved', d.transactions.filter((t) => t.type === 'sell').length === 1)
+// dividend
+await btn('Income', true).click()
+await fill('Amount received (before tax/fees)', '45.000')
+await fill('Fees', '4.500')
+await page.getByLabel('Date', { exact: true }).fill('2026-06-15')
+await save('Record dividend')
+body = await main()
+// cost basis 902700 + 480000 = 1382700 for 150 → avg 9231.333..; sell 60: cost out 1382700×60/150 = 553080; proceeds 600000 → realized 46920
+ok('realized P/L after partial sale is +Rp46.920', body.includes('+Rp46.920'), body.match(/\+Rp4\d\.\d{3}/g)?.join(' '))
+ok('quantity after sale is 90', body.includes('90 shares'))
+ok('dividend counted as income', body.includes('Rp45.000'))
+
+// update price
+await btn('Update price').click()
+await page.getByLabel('Price per unit', { exact: true }).fill('10.200')
+await shot('update-price')
+await btn('Save price').click()
+await page.waitForTimeout(300)
+d = await data()
+ok('price updated with timestamp', d.assets.find((a) => a.id === bbca.id).currentPrice === '10200')
+ok('price age label shown', await visible('Price updated today'))
+
+// gold, crypto (USD, fractional), cash
+await go('#/asset/new')
+await fill('Asset name', 'Antam Gold')
+await sel('Category').selectOption('gold')
+await fill('Quantity', '10')
+await fill('Price paid per unit', '1.450.000')
+await page.getByLabel('Purchase date', { exact: true }).fill('2026-02-01')
+await page.getByLabel('Current estimated price per unit', { exact: true }).fill('1.620.000')
+await save('Add asset')
+await go('#/asset/new')
+await fill('Asset name', 'Bitcoin')
+await page.getByLabel('Ticker or symbol (optional)', { exact: true }).fill('BTC')
+await sel('Category').selectOption('crypto')
+await page.locator('select').nth(1).selectOption('USD')
+await fill('Quantity', '0,0125')
+await fill('Price paid per unit', '62.000')
+await fill('Fees', '1,5')
+await page.getByLabel('Purchase date', { exact: true }).fill('2026-04-20')
+await page.getByLabel('Current estimated price per unit', { exact: true }).fill('88.000')
+await save('Add asset')
+d = await data()
+const btcTx = d.transactions.find((t) => d.assets.find((a) => a.name === 'Bitcoin')?.id === t.assetId)
+ok('fractional crypto stored exactly', btcTx?.quantity === '0.0125' && btcTx?.amount === '775' && btcTx?.fee === '1.5')
+await go('#/asset/new')
+await fill('Asset name', 'Emergency savings')
+await sel('Category').selectOption('cash')
+await fill('Amount', '20.000.000')
+await page.getByLabel('Purchase date', { exact: true }).fill('2026-01-05')
+await save('Add asset')
+d = await data()
+ok('four assets stored', d.assets.length === 4)
+
+// ---------- portfolio & home ----------
+await go('#/portfolio')
+body = await main()
+// IDR value: BBCA 90×10200 = 918000; gold 16.200.000; cash 20.000.000 → 37.118.000
+ok('portfolio IDR total excludes USD without a rate', body.includes('Rp37.118.000'))
+ok('warning about USD assets not in total', await visible('USD assets are not in the IDR total'))
+await shot('portfolio')
+await page.getByRole('tab', { name: 'USD', exact: true }).click()
+ok('USD view shows Bitcoin value $1.100,00', (await main()).includes('$1.100,00'))
+await page.getByRole('tab', { name: 'IDR', exact: true }).click()
+await go('#/settings/rates')
+await page.getByLabel('Value of 1 USD in IDR', { exact: true }).fill('16.000')
+await btn('Save', true).click()
+await shot('exchange-rates')
+await go('#/')
+body = await page.locator('main').innerText()
+// + 1100 × 16000 = 17.600.000 → 54.718.000
+ok('home total converts USD only with the manual rate', body.includes('Rp54.718.000'), body.match(/Rp5\d\.\d{3}\.\d{3}/)?.[0])
+ok('greeting uses name', await visible('Raka'))
+ok('daily mindset reminder shown', await visible('Today’s mindset'))
+await shot('home')
+await page.mouse.wheel(0, 700)
+await shot('home-scrolled')
+
+// hide values
+await btn('Hide values').click()
+ok('hide values masks amounts', !(await page.locator('main').innerText()).includes('Rp54.718.000'))
+await btn('Show values').click()
+
+// ---------- transactions ----------
+await go('#/transactions')
+ok('transactions grouped by month', await visible('August 2026'))
+await page.getByLabel('Search asset, type or notes', { exact: true }).fill('gold')
+ok('search filters transactions', (await page.locator('main').innerText()).includes('Antam Gold') && !(await page.locator('main').innerText()).includes('Bank Central Asia'))
+await page.getByLabel('Search asset, type or notes', { exact: true }).fill('')
+await btn('Filters').click()
+await page.getByRole('dialog').locator('select').nth(1).selectOption('dividend')
+await btn(/Show 1 result/).click()
+ok('type filter shows one dividend', (await page.locator('main').innerText()).includes('Dividend · Bank Central Asia'))
+await shot('transactions-filtered')
+await btn('Clear filters').click()
+await page.getByRole('tab', { name: 'Monthly summary' }).click()
+ok('monthly summary shows realized P/L', (await main()).includes('+Rp46.920'))
+await shot('monthly-summary')
+const [csvDl] = await Promise.all([page.waitForEvent('download'), btn('Export CSV').click()])
+const csv = fs.readFileSync(await csvDl.path(), 'utf8')
+ok('transactions CSV has header and realized value', csv.includes('Realized P/L') && csv.includes(',46920,') && csv.split('\r\n').length >= 8)
+
+// ---------- rules, decisions ----------
+await go('#/rules')
+await btn('Never invest in something I do not understand.').click()
+await btn('Always evaluate downside risk.').click()
+await btn('Add rule').click()
+await page.getByLabel('Rule', { exact: true }).fill('No single stock above 20% of my portfolio.')
+await btn('Save rule').click()
+await page.getByRole('button', { name: 'Mark important' }).first().click()
+d = await data()
+ok('three rules saved, one important', d.rules.length === 3 && d.rules.filter((r) => r.favorite).length === 1)
+await shot('rules')
+await go('#/decisions/new')
+ok('rules shown before decision', await visible('Never invest in something I do not understand.'))
+await page.getByRole('checkbox', { name: 'This decision is consistent with my rules' }).click()
+await sel('Asset').selectOption({ label: 'Antam Gold' })
+await page.getByLabel('Investment thesis', { exact: true }).fill('Gold as a long-term hedge against currency weakness; 10% of portfolio.')
+await page.getByLabel('Potential risks', { exact: true }).fill('Gold can stay flat for years.')
+await page.getByRole('radio', { name: '4' }).click()
+await btn('6 months').click()
+await shot('decision-form')
+await save('Record decision')
+d = await data()
+ok('decision saved with confidence, rules flag and review date', d.decisions[0]?.confidence === 4 && d.decisions[0]?.rulesReviewed && d.decisions[0]?.reviewDate === '2027-05-20')
+await shot('decision-detail')
+await btn('Review decision').click()
+await page.getByRole('group', { name: 'Was my original thesis correct?' }).getByRole('tab', { name: 'Partly' }).click()
+await page.getByLabel('What actually happened?', { exact: true }).fill('Price rose more than expected.')
+await page.getByRole('group', { name: 'Was the decision based on sound reasoning?' }).getByRole('tab', { name: 'Yes' }).click()
+await save('Save review')
+d = await data()
+ok('decision reviewed and completed', d.decisions[0].status === 'completed' && d.decisions[0].review.thesisCorrect === 'partly')
+
+// ---------- journal ----------
+await go('#/journal/new')
+await page.getByLabel('Title', { exact: true }).fill('Why I hold BCA')
+await btn('What could make my investment thesis wrong?').click()
+await page.keyboard.type('A long period of falling loan growth.')
+await page.getByLabel('Add tag', { exact: true }).fill('banking')
+await page.keyboard.press('Enter')
+await sel('Related asset (optional)').selectOption({ label: 'Bank Central Asia' })
+await shot('journal-editor')
+await save('Save entry')
+d = await data()
+ok('journal entry saved with prompt, tag and asset', d.journal[0]?.body.includes('What could make my investment thesis wrong?') && d.journal[0]?.tags[0] === 'banking' && d.journal[0]?.assetId === bbca.id)
+await shot('journal-entry')
+await go('#/journal')
+await page.getByLabel('Search entries, tags or assets', { exact: true }).fill('banking')
+ok('journal search by tag', await visible('Why I hold BCA'))
+await shot('journal')
+
+// unsaved changes guard
+await go('#/journal/new')
+await page.getByLabel('Title', { exact: true }).fill('draft')
+await page.getByLabel('Back', { exact: true }).click()
+ok('discard dialog on unsaved form', await visible('Discard changes?'))
+await btn('Discard').click()
+
+// ---------- goals ----------
+await go('#/goals/new')
+await page.getByLabel('Goal name', { exact: true }).fill('Emergency fund 6 months')
+await sel('Category').selectOption('emergency')
+await fill('Target amount', '50.000.000')
+await fill('Current amount', '20.000.000')
+await page.getByLabel('Target date (optional)', { exact: true }).fill('2027-12-31')
+await save('Create goal')
+ok('goal shows 40% progress', (await main()).includes('40%'))
+await btn('Update progress').click()
+await fill('New total amount', '27.500.000')
+await btn('Save', true).click()
+await page.waitForTimeout(300)
+body = await main()
+ok('goal progress updated to 55% with remaining amount', body.includes('55%') && body.includes('Rp22.500.000'))
+await shot('goal-detail')
+
+// ---------- learn ----------
+await go('#/learn')
+ok('lessons listed', await visible('The Power of Compound Growth'))
+await shot('learn')
+await text('The Power of Compound Growth').click()
+ok('lesson has example, takeaway and reflection', (await visible('Practical example')) && (await visible('Key takeaway')) && (await visible('Reflection question')))
+await shot('lesson')
+await btn('Save lesson').click()
+await btn('Mark as completed').click()
+d = await data()
+ok('lesson completed and saved', d.lessons[0]?.completedAt && d.lessons[0]?.favorite)
+await go('#/knowledge')
+await page.getByLabel('Search terms and notes', { exact: true }).fill('margin')
+ok('knowledge search finds Margin of Safety', await visible('Margin of Safety'))
+await shot('knowledge')
+
+// ---------- reflection, watchlist, income, reading, milestones ----------
+await go('#/reflection')
+await page.getByRole('group', { name: 'Did I learn something about investing today?' }).getByRole('tab', { name: 'Yes' }).click()
+await page.getByRole('group', { name: 'Did I make an emotional financial decision?' }).getByRole('tab', { name: 'No' }).click()
+await page.getByLabel('What is one thing I can improve tomorrow?', { exact: true }).fill('Check prices only on Sundays.')
+await btn('Save reflection').click()
+d = await data()
+ok('reflection saved', d.reflections.length === 1 && d.reflections[0].answers.emotional === 'no')
+await shot('reflection')
+await go('#/watchlist')
+await btn('Add to watchlist').click()
+await page.getByLabel('Asset name', { exact: true }).fill('Telkom Indonesia')
+await page.getByLabel('Symbol', { exact: true }).fill('TLKM')
+await fill('Estimated price', '3.100')
+await fill('Target observation price', '2.800')
+await page.getByLabel('Reason for watching', { exact: true }).fill('Dividend history; studying debt levels.')
+await btn('Save', true).click()
+ok('watchlist item with neutral distance note', await visible('above your observation price'))
+await shot('watchlist')
+await go('#/income')
+ok('income includes dividend from transactions', await visible('from transactions'))
+await btn('Record income').click()
+await page.getByLabel('Source', { exact: true }).fill('Savings account')
+await fill('Amount received', '125.000')
+await page.getByLabel('Date', { exact: true }).fill('2026-10-31')
+await btn('Save', true).click()
+await shot('income')
+await go('#/reading')
+await btn('Add a book').click()
+await page.getByLabel('Title', { exact: true }).fill('The Intelligent Investor')
+await page.getByLabel('Author', { exact: true }).fill('Benjamin Graham')
+await btn('Save', true).click()
+await go('#/milestones')
+await btn('First investment').click()
+await page.getByLabel('Date', { exact: true }).fill('2026-01-05')
+await btn('Save', true).click()
+d = await data()
+ok('watchlist, income, reading and milestone saved', d.watchlist.length === 1 && d.income.length === 1 && d.reading.length === 1 && d.milestones.length === 1)
+await shot('milestones')
+
+// ---------- snapshots over several days, insights ----------
+for (const day of [21, 22, 23]) {
+  await page.clock.setSystemTime(new Date(2026, 10, day, 9, 0))
+  await page.reload()
+  await page.waitForTimeout(500)
+  if (day === 22) {
+    await go(`#/asset/${bbca.id}`)
+    await btn('Update price').click()
+    await page.getByLabel('Price per unit', { exact: true }).fill('9.800')
+    await btn('Save price').click()
+  }
+}
+d = await data()
+ok('one automatic snapshot per day, past days kept', d.snapshots.filter((s) => s.kind === 'auto').length === 4)
+const s20 = d.snapshots.find((s) => s.id === 'auto-2026-11-20')
+ok('earlier snapshot not re-priced', s20?.values.IDR.value === '37118000')
+await go('#/insights')
+await text('Money in and out').waitFor()
+body = await main()
+ok('performance separates realized and unrealized', body.includes('Realized gain or loss') && body.includes('Unrealized gain or loss') && body.toLowerCase().includes('money in and out (not returns)'))
+ok('simple-return disclaimer shown', body.includes('not a time-weighted or money-weighted'))
+ok('value-over-time chart present', await page.getByRole('img', { name: /Portfolio value and invested capital over time/ }).isVisible())
+await shot('performance')
+await page.mouse.wheel(0, 900)
+await shot('performance-charts')
+await btn('Show table').first().click()
+ok('chart table view available', await page.locator('table').first().isVisible())
+await go('#/insights?tab=allocation')
+ok('allocation donut with legend', await page.getByRole('img', { name: /Allocation by category/ }).isVisible())
+const allocText = await main()
+ok('allocation percentages shown', /Cash\s*[\d,]+%/.test(allocText.replace(/\n/g, ' ')) || allocText.includes('%'))
+await shot('allocation')
+await page.getByRole('tab', { name: 'Invested capital' }).click()
+await shot('allocation-capital')
+await go('#/insights?tab=history')
+await btn('Save a snapshot now').click()
+await page.getByLabel('Note (optional)', { exact: true }).fill('Before year-end review')
+await btn('Save snapshot').click()
+await shot('snapshots')
+
+// ---------- backup, erase, restore ----------
+await go('#/settings/data')
+const [dl] = await Promise.all([page.waitForEvent('download'), btn('Export all data (JSON)').click()])
+const backupPath = '/tmp/im-backup.json'
+fs.copyFileSync(await dl.path(), backupPath)
+const backup = JSON.parse(fs.readFileSync(backupPath, 'utf8'))
+ok('backup has app id and all records', backup.app === 'investor-mindset' && backup.data.assets.length === 4 && backup.data.transactions.length === 7)
+const [pdl] = await Promise.all([page.waitForEvent('download'), btn(/Portfolio summary/).click()])
+ok('portfolio CSV export', fs.readFileSync(await pdl.path(), 'utf8').includes('Antam Gold'))
+const [jdl] = await Promise.all([page.waitForEvent('download'), btn(/Journal, decisions/).click()])
+ok('journal markdown export', fs.readFileSync(await jdl.path(), 'utf8').includes('Why I hold BCA'))
+await shot('backup')
+// invalid file is rejected
+fs.writeFileSync('/tmp/im-bad.json', '{"app":"something-else"}')
+await page.locator('input[type=file]').setInputFiles('/tmp/im-bad.json')
+ok('invalid backup rejected', await visible('This is not an Investor Mindset backup file.'))
+await go('#/settings')
+await btn(/Erase all data/).click()
+await btn('Continue').click()
+await btn('Erase everything').click()
+await page.waitForTimeout(600)
+d = await data()
+ok('erase removes all records', d.assets.length === 0 && d.transactions.length === 0 && d.journal.length === 0)
+await go('#/settings/data')
+await page.locator('input[type=file]').setInputFiles(backupPath)
+ok('backup preview shows counts', await visible('Backup checked'))
+await shot('import-check')
+await btn('Replace all my data').click()
+await page.waitForTimeout(800)
+d = await data()
+ok('restore brings everything back', d.assets.length === 4 && d.transactions.length === 7 && d.decisions.length === 1 && d.goals[0]?.history.length === 2)
+
+// persistence after reload
+await page.reload()
+await page.waitForTimeout(600)
+await go('#/portfolio')
+ok('data persists after restart', (await main()).includes('Bank Central Asia'))
+
+// ---------- dark mode ----------
+await go('#/settings')
+await page.getByRole('radio', { name: 'Dark' }).click()
+await shot('settings-dark')
+await go('#/')
+ok('dark class applied', await page.evaluate(() => document.documentElement.classList.contains('dark')))
+await shot('home-dark')
+await go(`#/asset/${bbca.id}`)
+await shot('asset-dark')
+await go('#/insights?tab=allocation')
+await shot('allocation-dark')
+await go('#/journal')
+await shot('journal-dark')
+await go('#/settings')
+await page.getByRole('radio', { name: 'Light' }).click()
+await go('#/more')
+await shot('all-tools')
+await go('#/settings/privacy')
+await shot('privacy')
+
+ok('no external network requests', external.length === 0, external.slice(0, 3).join(' '))
+ok('no console errors', errors.length === 0, errors.slice(0, 3).join(' | '))
+const failed = results.filter((r) => !r.pass)
+console.log(`\n${results.length - failed.length}/${results.length} checks passed`)
+await browser.close()
+process.exit(failed.length ? 1 : 0)
