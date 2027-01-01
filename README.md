@@ -114,10 +114,9 @@ App id: `com.investormindset.app`. Version: `1.0.0` (versionCode 1). Raise both 
 
 ### Icons and splash
 
-The sources are in `resources/` (SVG and 1024 px PNG). To regenerate:
+The sources are the PNGs in `resources/` (the previous SVGs are kept in `resources/old/`). The full-screen opening artwork is `public/splash.webp`, shown by `index.html` and faded out by `src/splash.ts` (Android 12+ only allows an icon in the system splash). To regenerate:
 
 ```bash
-node scripts/render-assets.mjs                # SVG → PNG (needs a Chromium path in CHROME_PATH)
 npx @capacitor/assets generate --android      # writes all Android densities
 ```
 
